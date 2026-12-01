@@ -629,6 +629,76 @@ describe("HostProvider render integration", () => {
     expect(unsubscribe).toHaveBeenCalled();
   });
 
+  test("opens a new chat in the current project without waiting for other projects' session lists", async () => {
+    const created: HostSessionSnapshot = {
+      ...snapshot,
+      id: "session-new",
+      title: "New session",
+      reasoning: "none",
+      entries: [],
+    };
+    host.listProjects.mockResolvedValue([{ directory: "/other" }, { directory: "/project" }]);
+    host.listSessions.mockImplementation(async (directory: string) =>
+      directory === "/project" ? [summary] : [],
+    );
+    host.createSession.mockResolvedValue(created);
+
+    render(
+      <HostProvider>
+        <Probe />
+      </HostProvider>,
+    );
+    await waitFor(() => expect(workspace.bootState).toBe("ready"));
+    await act(() => actions.selectSession(summary.id));
+    expect(transcript.scope?.sessionId).toBe(summary.id);
+    expect(messages.length).toBeGreaterThan(0);
+
+    const olderList = Promise.withResolvers<HostSessionSummary[]>();
+    const currentList = Promise.withResolvers<HostSessionSummary[]>();
+    host.listSessions.mockImplementationOnce(() => olderList.promise);
+    let olderRefresh!: Promise<void>;
+    await act(async () => {
+      olderRefresh = actions.renameSession(summary.id, summary.title);
+    });
+    host.listSessions.mockImplementation((directory: string) =>
+      directory === "/other" ? currentList.promise : Promise.resolve([summary, created]),
+    );
+    host.readSession.mockImplementation((id: string) =>
+      id === created.id ? new Promise<HostSessionSnapshot>(() => {}) : Promise.resolve(snapshot),
+    );
+
+    let opened = false;
+    await act(async () => {
+      void actions.startNewChat().then(() => {
+        opened = true;
+      });
+    });
+    expect(host.createSession).toHaveBeenCalledWith({
+      directory: "/project",
+      model: created.model,
+      reasoning: created.reasoning,
+    });
+    expect(state.activeSessionId).toBe(created.id);
+    expect(state.sessions).toContainEqual(
+      expect.objectContaining({ id: created.id, directory: "/project", title: "New session" }),
+    );
+    expect(transcript.scope?.sessionId).toBe(created.id);
+    expect(transcript.phase).toBe("ready");
+    expect(messages).toEqual([]);
+    expect(opened).toBe(true);
+
+    await act(async () => {
+      olderList.resolve([]);
+      await olderRefresh;
+    });
+    expect(state.activeSessionId).toBe(created.id);
+    expect(state.sessions.map((session) => session.id)).toContain(created.id);
+
+    await act(async () => currentList.resolve([]));
+    expect(state.activeSessionId).toBe(created.id);
+    expect(state.sessions.filter((session) => session.id === created.id)).toHaveLength(1);
+  });
+
   test("sends an explicit empty allowlist when every skill is disabled in a new chat", async () => {
     const created: HostSessionSnapshot = {
       ...snapshot,
