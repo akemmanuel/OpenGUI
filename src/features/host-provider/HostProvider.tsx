@@ -52,6 +52,7 @@ import { findModel } from "@/lib/utils";
 import {
   createSessionProjectDetachMeta,
   createSessionProjectMoveMeta,
+  getSessionExecutionDirectory,
   makeProjectKey,
   shouldAutoNameSession,
 } from "@/hooks/agent-session-utils";
@@ -1186,7 +1187,8 @@ function HostProviderBody({
       openDirectory: async () => getDesktopShellClient().dialog.openDirectory(),
       connectToProject,
       startNewChat: async () => {
-        const directory = activeTargetDirectory;
+        const activeSession = sessions.find((item) => item.id === activeSessionId);
+        const directory = getSessionExecutionDirectory(activeSession) ?? activeTargetDirectory;
         if (!directory) throw new Error("Connect a project before starting a chat");
         if (!selectedModel) throw new Error("Select a model before starting a chat");
         const created = await requireHost().createSession({
@@ -1197,10 +1199,16 @@ function HostProviderBody({
           },
           reasoning: effectiveReasoningEffort,
         });
-        setActiveSessionId(created.id);
+        // The successful create already has the sidebar row and transcript.
+        // A fresh list request supersedes any list that started before creation.
+        const session = toSession(created, activeWorkspaceId);
+        setSessions((current) => [session, ...current.filter((item) => item.id !== session.id)]);
+        activeSnapshotRef.current = created;
+        activeStreamRef.current = createHostTranscriptStream(created);
+        setActiveTargetDirectory(created.projectDirectory);
         activeSessionIdRef.current = created.id;
-        await refreshSessions();
-        await hydrateTranscript(created.id);
+        setActiveSessionId(created.id);
+        void refreshSessions().catch(notifyUnknownError);
       },
       setActiveTarget: (directory) => {
         setActiveTargetDirectory(normalizeProjectPath(directory));
