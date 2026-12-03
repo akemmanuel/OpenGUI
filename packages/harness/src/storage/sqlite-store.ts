@@ -26,24 +26,59 @@ import type {
 
 export const HARNESS_DATABASE_FILENAME = "opengui-harness-v1.sqlite";
 
+/** Entry kinds that decide a Session's status; the latest one wins. */
+const RUN_LIFECYCLE_KINDS = [
+  "run_started",
+  "run_failed",
+  "run_interrupted",
+  "run_aborted",
+  "run_completed",
+] as const satisfies readonly SessionEntryKind[];
+
+const RUN_TERMINAL_KINDS = [
+  "run_completed",
+  "run_failed",
+  "run_aborted",
+  "run_interrupted",
+] as const satisfies readonly SessionEntryKind[];
+
+function statusFromRunKind(kind: string | null | undefined): SessionStatus | null {
+  switch (kind) {
+    case "run_started":
+      return "running";
+    case "run_failed":
+      return "failed";
+    case "run_interrupted":
+      return "interrupted";
+    case "run_aborted":
+      return "stopped";
+    case "run_completed":
+      return "idle";
+    default:
+      return null;
+  }
+}
+
 function statusFromEntries(entries: SessionEntry[]): SessionStatus {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
-    switch (entries[index]?.kind) {
-      case "run_started":
-        return "running";
-      case "run_failed":
-        return "failed";
-      case "run_interrupted":
-        return "interrupted";
-      case "run_aborted":
-        return "stopped";
-      case "run_completed":
-        return "idle";
-      default:
-        break;
-    }
+    const status = statusFromRunKind(entries[index]?.kind);
+    if (status) return status;
   }
   return "idle";
+}
+
+/**
+ * Default budget for decoded Session entries kept in memory, measured in
+ * persisted payload bytes. Large Sessions (thousands of tool calls) are read on
+ * every model turn and every client snapshot; re-reading and re-parsing them
+ * from SQLite each time blocks the event loop.
+ */
+export const DEFAULT_SESSION_ENTRY_CACHE_BYTES = 64 * 1024 * 1024;
+
+interface CachedSessionEntries {
+  entries: SessionEntry[];
+  lastSequence: number;
+  bytes: number;
 }
 
 function decodeEntry(row: SessionEntryTable): SessionEntry {
@@ -73,11 +108,30 @@ export class SqliteSessionStore {
   readonly #database: Kysely<HarnessDatabase>;
   readonly #ids: IdGenerator;
   readonly #ready: Promise<void>;
+  /**
+   * Decoded entries per Session, most recently used last. Entries are
+   * append-only except for `pinSessionSkills` and `deleteSession`, which
+   * invalidate; `readSession` therefore only fetches rows newer than
+   * `lastSequence`.
+   */
+  readonly #entryCache = new Map<string, CachedSessionEntries>();
+  /** Bumped on invalidation so in-flight reads do not re-cache stale entries. */
+  readonly #entryCacheGenerations = new Map<string, number>();
+  readonly #entryCacheMaxBytes: number;
+  #entryCacheBytes = 0;
 
-  constructor(dataDirectory: string, ids: IdGenerator) {
+  constructor(
+    dataDirectory: string,
+    ids: IdGenerator,
+    options: { entryCacheMaxBytes?: number } = {},
+  ) {
     mkdirSync(dataDirectory, { recursive: true });
     this.databasePath = join(dataDirectory, HARNESS_DATABASE_FILENAME);
     this.#ids = ids;
+    this.#entryCacheMaxBytes = Math.max(
+      0,
+      options.entryCacheMaxBytes ?? DEFAULT_SESSION_ENTRY_CACHE_BYTES,
+    );
     this.#database = new Kysely<HarnessDatabase>({
       dialect: new NodeNativeSqliteDialect(this.databasePath),
     });
@@ -279,6 +333,8 @@ export class SqliteSessionStore {
         .where("id", "=", row.id)
         .executeTakeFirstOrThrow();
     });
+    // The only in-place entry rewrite: drop cached entries for this Session.
+    this.#invalidateEntries(sessionId);
   }
 
   async enqueueFollowUp(sessionId: string, prompt: PromptInput, now: string) {
@@ -462,11 +518,15 @@ export class SqliteSessionStore {
 
   async deleteSession(sessionId: string) {
     await this.#ready;
-    const result = await this.#database
-      .deleteFrom("sessions")
-      .where("id", "=", sessionId)
-      .executeTakeFirst();
-    if (result.numDeletedRows === 0n) throw new Error(`Session not found: ${sessionId}`);
+    try {
+      const result = await this.#database
+        .deleteFrom("sessions")
+        .where("id", "=", sessionId)
+        .executeTakeFirst();
+      if (result.numDeletedRows === 0n) throw new Error(`Session not found: ${sessionId}`);
+    } finally {
+      this.#invalidateEntries(sessionId);
+    }
   }
 
   async readSession(sessionId: string) {
@@ -477,50 +537,115 @@ export class SqliteSessionStore {
       .where("id", "=", sessionId)
       .executeTakeFirst();
     if (!session) throw new Error(`Session not found: ${sessionId}`);
-    const entries = (
-      await this.#database
-        .selectFrom("session_entries")
-        .selectAll()
-        .where("session_id", "=", sessionId)
-        .orderBy("sequence")
-        .execute()
-    ).map(decodeEntry);
-    return { summary: this.#summary(session, entries), entries };
+    const entries = await this.#readEntries(sessionId);
+    return { summary: this.#summary(session, statusFromEntries(entries)), entries };
   }
 
-  #summary(session: SessionTable, entries: SessionEntry[]): SessionSummary {
+  /**
+   * Returns all entries of a Session in sequence order. Previously decoded
+   * entries come from memory; only rows appended since the last read are
+   * fetched. Callers get a fresh array but share the (read-only) entry objects.
+   */
+  async #readEntries(sessionId: string): Promise<SessionEntry[]> {
+    const generation = this.#entryCacheGenerations.get(sessionId) ?? 0;
+    const cached = this.#entryCache.get(sessionId);
+    const rows = await this.#database
+      .selectFrom("session_entries")
+      .selectAll()
+      .where("session_id", "=", sessionId)
+      .where("sequence", ">", cached?.lastSequence ?? 0)
+      .orderBy("sequence")
+      .execute();
+    if (cached && (this.#entryCacheGenerations.get(sessionId) ?? 0) !== generation) {
+      // Cached prefix was invalidated while querying; read again from scratch.
+      return this.#readEntries(sessionId);
+    }
+    const appended = rows.map(decodeEntry);
+    const entries = cached ? cached.entries.concat(appended) : appended;
+    if ((this.#entryCacheGenerations.get(sessionId) ?? 0) === generation) {
+      let bytes = cached?.bytes ?? 0;
+      for (const row of rows) bytes += row.payload_json.length;
+      this.#storeEntries(sessionId, {
+        entries,
+        lastSequence: entries.at(-1)?.sequence ?? 0,
+        bytes,
+      });
+    }
+    return entries.slice();
+  }
+
+  #storeEntries(sessionId: string, next: CachedSessionEntries) {
+    const previous = this.#entryCache.get(sessionId);
+    // A concurrent read may already have cached a longer prefix; keep it.
+    if (previous && previous.lastSequence > next.lastSequence) return;
+    if (previous) {
+      this.#entryCache.delete(sessionId);
+      this.#entryCacheBytes -= previous.bytes;
+    }
+    if (next.bytes > this.#entryCacheMaxBytes) return;
+    this.#entryCache.set(sessionId, next);
+    this.#entryCacheBytes += next.bytes;
+    for (const [oldestId, oldest] of this.#entryCache) {
+      if (this.#entryCacheBytes <= this.#entryCacheMaxBytes) break;
+      this.#entryCache.delete(oldestId);
+      this.#entryCacheBytes -= oldest.bytes;
+    }
+  }
+
+  #invalidateEntries(sessionId: string) {
+    this.#entryCacheGenerations.set(
+      sessionId,
+      (this.#entryCacheGenerations.get(sessionId) ?? 0) + 1,
+    );
+    const cached = this.#entryCache.get(sessionId);
+    if (!cached) return;
+    this.#entryCache.delete(sessionId);
+    this.#entryCacheBytes -= cached.bytes;
+  }
+
+  #summary(session: SessionTable, status: SessionStatus): SessionSummary {
     return {
       id: session.id,
       projectDirectory: session.project_directory,
       title: session.title,
       createdAt: session.created_at,
       updatedAt: session.updated_at,
-      status: statusFromEntries(entries),
+      status,
     };
+  }
+
+  /**
+   * Summaries for many Sessions without loading their entries: the status is
+   * derived from each Session's latest run lifecycle entry.
+   */
+  async #listSummaries(projectDirectory?: string) {
+    let query = this.#database
+      .selectFrom("sessions")
+      .selectAll("sessions")
+      .select((eb) =>
+        eb
+          .selectFrom("session_entries")
+          .select("session_entries.kind")
+          .whereRef("session_entries.session_id", "=", "sessions.id")
+          .where("session_entries.kind", "in", RUN_LIFECYCLE_KINDS)
+          .orderBy("session_entries.sequence", "desc")
+          .limit(1)
+          .as("last_run_kind"),
+      );
+    if (projectDirectory !== undefined)
+      query = query.where("sessions.project_directory", "=", projectDirectory);
+    const rows = await query
+      .orderBy("sessions.updated_at", "desc")
+      .orderBy("sessions.id", "desc")
+      .execute();
+    return rows.map(({ last_run_kind, ...session }) =>
+      this.#summary(session, statusFromRunKind(last_run_kind) ?? "idle"),
+    );
   }
 
   async listSessions(projectDirectory: string) {
     await this.#ready;
-    const sessions = await this.#database
-      .selectFrom("sessions")
-      .selectAll()
-      .where("project_directory", "=", projectDirectory)
-      .orderBy("updated_at", "desc")
-      .orderBy("id", "desc")
-      .execute();
-    return Promise.all(
-      sessions.map(async (session) => {
-        const entries = (
-          await this.#database
-            .selectFrom("session_entries")
-            .selectAll()
-            .where("session_id", "=", session.id)
-            .orderBy("sequence")
-            .execute()
-        ).map(decodeEntry);
-        return this.#summary(session, entries);
-      }),
-    );
+    return this.#listSummaries(projectDirectory);
   }
 
   async searchSessionMessages(projectDirectories: readonly string[], query: string) {
@@ -553,25 +678,7 @@ export class SqliteSessionStore {
 
   async listAllSessions() {
     await this.#ready;
-    const sessions = await this.#database
-      .selectFrom("sessions")
-      .selectAll()
-      .orderBy("updated_at", "desc")
-      .orderBy("id", "desc")
-      .execute();
-    return Promise.all(
-      sessions.map(async (session) => {
-        const entries = (
-          await this.#database
-            .selectFrom("session_entries")
-            .selectAll()
-            .where("session_id", "=", session.id)
-            .orderBy("sequence")
-            .execute()
-        ).map(decodeEntry);
-        return this.#summary(session, entries);
-      }),
-    );
+    return this.#listSummaries();
   }
 
   async recoverInterruptedRuns(now: string) {
@@ -581,24 +688,30 @@ export class SqliteSessionStore {
       .set({ state: "pending" })
       .where("state", "=", "dispatched")
       .execute();
-    const sessions = await this.#database.selectFrom("sessions").select("id").execute();
-    const terminalKinds = new Set<SessionEntryKind>([
-      "run_completed",
-      "run_failed",
-      "run_aborted",
-      "run_interrupted",
-    ]);
-    for (const session of sessions) {
-      const entries = (await this.readSession(session.id)).entries;
-      const unfinishedRunIds = new Set<string>();
-      for (const entry of entries) {
-        const runId = typeof entry.payload.runId === "string" ? entry.payload.runId : null;
-        if (!runId) continue;
-        if (entry.kind === "run_started") unfinishedRunIds.add(runId);
-        if (terminalKinds.has(entry.kind)) unfinishedRunIds.delete(runId);
-      }
-      for (const runId of unfinishedRunIds) {
-        await this.appendEntry(session.id, "run_interrupted", { runId }, now);
+    // Only run lifecycle entries matter here; avoid decoding whole Sessions.
+    const rows = await this.#database
+      .selectFrom("session_entries")
+      .select([
+        "session_id",
+        "kind",
+        sql<unknown>`json_extract(payload_json, '$.runId')`.as("run_id"),
+      ])
+      .where("kind", "in", RUN_LIFECYCLE_KINDS)
+      .orderBy("session_id")
+      .orderBy("sequence")
+      .execute();
+    const terminalKinds = new Set<string>(RUN_TERMINAL_KINDS);
+    const unfinished = new Map<string, Set<string>>();
+    for (const row of rows) {
+      if (typeof row.run_id !== "string" || !row.run_id) continue;
+      let runIds = unfinished.get(row.session_id);
+      if (!runIds) unfinished.set(row.session_id, (runIds = new Set()));
+      if (row.kind === "run_started") runIds.add(row.run_id);
+      if (terminalKinds.has(row.kind)) runIds.delete(row.run_id);
+    }
+    for (const [sessionId, runIds] of unfinished) {
+      for (const runId of runIds) {
+        await this.appendEntry(sessionId, "run_interrupted", { runId }, now);
       }
     }
   }
